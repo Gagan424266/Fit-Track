@@ -1,7 +1,7 @@
 import { loadWorkbook, num } from "./sheet.js";
 
 const app = document.querySelector("#app");
-const CACHE_KEY = "fit-track-sheet-v3";
+const CACHE_KEY = "fit-track-sheet-v4";
 const MOVE_GOAL = 500;
 const STEP_GOAL = 10000;
 const TABS = [
@@ -10,11 +10,13 @@ const TABS = [
   ["activity", "Activity", iconRun],
   ["food", "Food", iconFood],
   ["log", "Log", iconList],
+  ["reports", "Report", iconReport],
 ];
 
 let book = readCache();
 let selectedDate = latestDate(book);
 let tab = "today";
+let reportCursor = 0;
 let banner = book ? "" : "Loading the sheet…";
 let warn = false;
 let syncing = false;
@@ -29,12 +31,12 @@ function render() {
       <header class="top">
         <div>
           <p class="eyebrow">${esc(tabLabel(tab))}</p>
-          <h1>${esc(view.date ? formatDay(view.date) : "Fit-Track")}</h1>
+          <h1>${esc(tab === "reports" && view.report ? weekTitle(view.report) : (view.date ? formatDay(view.date) : "Fit-Track"))}</h1>
         </div>
         <div class="daybar">
-          <button id="prev" type="button" aria-label="Previous day">‹</button>
+          <button id="prev" type="button" aria-label="${tab === "reports" ? "Previous week" : "Previous day"}">‹</button>
           <button class="sync${syncing ? " spin" : ""}" id="sync" type="button" aria-label="Sync" ${syncing ? "disabled" : ""}>${iconSync()}</button>
-          <button id="next" type="button" aria-label="Next day">›</button>
+          <button id="next" type="button" aria-label="${tab === "reports" ? "Next week" : "Next day"}">›</button>
         </div>
       </header>
       ${banner ? `<p class="banner${warn ? " warn" : ""}">${esc(banner)}</p>` : ""}
@@ -53,6 +55,7 @@ function render() {
   document.querySelectorAll("[data-tab]").forEach((button) => {
     button.onclick = () => {
       tab = button.dataset.tab;
+      if (tab === "reports") reportCursor = reportIndexFor(selectedDate);
       render();
     };
   });
@@ -63,6 +66,7 @@ function panels(view) {
   if (tab === "activity") return activityPanel(view);
   if (tab === "food") return foodPanel(view);
   if (tab === "log") return logPanel(view);
+  if (tab === "reports") return reportsPanel(view);
   return todayPanel(view);
 }
 
@@ -203,6 +207,108 @@ function mealCard(row) {
   `;
 }
 
+function reportsPanel(view) {
+  const report = view.report;
+  if (!report) return `<p class="empty">No weekly report in the sheet yet.</p>`;
+  const suggestions = suggestionItems(report.Key_Suggestions);
+  const variance = num(report.Weight_Variance_kg);
+  return `
+    <article class="card status">
+      <h2>${esc(report.Report_ID || "Week")}</h2>
+      <p>${esc(report.Status_Summary || "")}</p>
+    </article>
+    <h2 class="section-title">Scorecard</h2>
+    <section class="tiles">
+      ${tile("Days", fmt(report.Days_Logged, 0), "logged", "#1ee4e1")}
+      ${tile("Steps", fmt(report.Avg_Daily_Steps, 0), "average / day", "#92e82a")}
+      ${tile("Walk", fmt(report.Walk_km, 2), "km this week", "#92e82a")}
+      ${tile("Run", fmt(report.Run_km, 2), "km this week", "#ffd60a")}
+      ${tile("Net burn", fmt(report.Avg_Net_Burn_kcal, 0), "kcal / day", "#fa114f")}
+      ${tile("Food", fmt(report.Avg_Food_Intake_kcal, 0), `of ${fmt(view.intakeTarget, 0)} kcal`, "#1ee4e1")}
+      ${tile("Protein", fmt(report.Avg_Protein_g, 0), `of ${fmt(view.proteinTarget, 0)} g`, "#92e82a")}
+      ${tile("Deficit", fmt(report.Total_Net_Deficit_kcal, 0), "kcal this week", "#fa114f")}
+    </section>
+    <article class="card" style="margin-top:14px">
+      <h2>Expected vs scale</h2>
+      ${weightChart(report)}
+      <div class="chart-key">
+        <span><i style="background:#1ee4e1"></i>Expected ${esc(fmt(expectedWeight(report), 2))} kg</span>
+        <span><i style="background:#fa114f"></i>Scale ${esc(fmt(report.End_Weight_kg, 2))} kg</span>
+      </div>
+    </article>
+    <section class="tiles">
+      ${tile("Expected", `${fmt(report.Expected_Fat_Loss_kg, 2)} kg`, "fat loss from deficit", "#1ee4e1")}
+      ${tile("Actual", signedKg(report.Actual_Weight_Change_kg), "scale change", "#fa114f")}
+      ${tile("Variance", signedKg(variance), varianceNote(variance), variance != null && variance < 0 ? "#fa114f" : "#92e82a")}
+      ${tile("Waist", `${fmt(report.End_Waist_cm, 2)} cm`, `${fmt(report.End_BodyFat_Pct, 1)}% body fat`, "#ffd60a")}
+    </section>
+    <h2 class="section-title">Suggestions</h2>
+    ${suggestions.length ? `<ol class="suggest">${suggestions.map((item, index) => `<li><b>${index + 1}</b><span>${esc(item)}</span></li>`).join("")}</ol>` : `<p class="empty">No suggestions on this report.</p>`}
+  `;
+}
+
+function expectedWeight(report) {
+  const start = num(report?.Start_Weight_kg);
+  if (start == null) return null;
+  return start - (num(report.Expected_Fat_Loss_kg) || 0);
+}
+
+function weightChart(report) {
+  const start = num(report.Start_Weight_kg);
+  const actual = num(report.End_Weight_kg);
+  const expected = expectedWeight(report);
+  if (start == null || actual == null || expected == null) return "";
+  const values = [start, actual, expected];
+  const span = Math.max(...values) - Math.min(...values);
+  const pad = Math.max(0.08, span * 0.6);
+  const min = Math.min(...values) - pad;
+  const max = Math.max(...values) + pad;
+  const yOf = (value) => 24 + ((max - value) / (max - min)) * 108;
+  const x0 = 28;
+  const x1 = 236;
+  const yStart = yOf(start);
+  let yExp = yOf(expected);
+  let yAct = yOf(actual);
+  if (Math.abs(yExp - yAct) < 18) {
+    if (yExp <= yAct) { yExp -= 9; yAct += 9; }
+    else { yAct -= 9; yExp += 9; }
+  }
+  return `
+    <svg class="weight-chart" viewBox="0 0 320 168" role="img" aria-label="Expected weight versus scale weight">
+      <line class="trace" x1="${x0}" y1="${yStart}" x2="${x1}" y2="${yOf(expected)}" stroke="#1ee4e1" stroke-width="3" stroke-linecap="round"></line>
+      <line class="trace" x1="${x0}" y1="${yStart}" x2="${x1}" y2="${yOf(actual)}" stroke="#fa114f" stroke-width="3" stroke-linecap="round"></line>
+      <circle cx="${x0}" cy="${yStart}" r="5" fill="#fff"></circle>
+      <circle cx="${x1}" cy="${yOf(expected)}" r="5" fill="#1ee4e1"></circle>
+      <circle cx="${x1}" cy="${yOf(actual)}" r="5" fill="#fa114f"></circle>
+      <text x="248" y="${yExp + 4}" fill="#1ee4e1" font-size="12">${esc(fmt(expected, 2))}</text>
+      <text x="248" y="${yAct + 4}" fill="#fa114f" font-size="12">${esc(fmt(actual, 2))}</text>
+      <text x="${x0}" y="160" fill="rgba(255,255,255,0.45)" font-size="11">${esc(formatDay(report.Week_Start))}</text>
+      <text x="${x1}" y="160" fill="rgba(255,255,255,0.45)" font-size="11" text-anchor="end">${esc(formatDay(report.Week_End))}</text>
+    </svg>
+  `;
+}
+
+function suggestionItems(text) {
+  return String(text || "")
+    .split(/\s*(?=\d+\.\s)/)
+    .map((item) => item.replace(/^\d+\.\s*/, "").trim())
+    .filter(Boolean);
+}
+
+function varianceNote(variance) {
+  if (variance == null || variance === 0) return "matches the deficit";
+  return variance < 0 ? "behind the deficit" : "ahead of the deficit";
+}
+
+function signedKg(value) {
+  const n = num(value);
+  if (n == null) return "—";
+  const text = `${fmt(Math.abs(n), 2)} kg`;
+  if (n > 0) return `+${text}`;
+  if (n < 0) return `−${text}`;
+  return text;
+}
+
 function logPanel(view) {
   if (!view.logs.length) return `<p class="empty">No rows for this day. Log in Gemini, then tap Sync.</p>`;
   return view.logs.map((row) => `
@@ -301,6 +407,8 @@ function model() {
     logs,
     meals: (book?.food || []).filter((row) => row.Date === (day?.Date || selectedDate)),
     date: day?.Date || selectedDate,
+    reports: sortedReports(),
+    report: activeReport(),
     weight: num(day?.Effective_Weight_kg) ?? num(profile.Latest_Weight_kg) ?? num(profile.Starting_Weight_kg),
     fat: num(day?.Effective_BodyFat_Pct) ?? num(profile.Latest_BodyFat_Pct),
     waistCm,
@@ -334,7 +442,8 @@ async function sync() {
     const when = new Date(book.fetchedAt).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" });
     const dayWord = book.summary.length === 1 ? "day" : "days";
     const meals = book.food?.length || 0;
-    banner = `Synced ${when} · ${book.summary.length} ${dayWord} · ${meals} meal${meals === 1 ? "" : "s"}`;
+    const reports = book.reports?.length || 0;
+    banner = `Synced ${when} · ${book.summary.length} ${dayWord} · ${meals} meal${meals === 1 ? "" : "s"} · ${reports} report${reports === 1 ? "" : "s"}`;
     warn = false;
   } catch (error) {
     banner = error?.message || "The sheet did not load. Share it as anyone with the link can view, then sync again.";
@@ -346,6 +455,14 @@ async function sync() {
 }
 
 function shift(delta) {
+  if (tab === "reports") {
+    const next = reportCursor + delta;
+    if (next < 0 || next >= sortedReports().length) return;
+    reportCursor = next;
+    banner = "";
+    render();
+    return;
+  }
   const dates = bookDates();
   const next = dates[dates.indexOf(selectedDate) + delta];
   if (!next) return;
@@ -411,6 +528,34 @@ function bookDates(data = book) {
 
 function latestDate(data) {
   return bookDates(data).at(-1) || "";
+}
+
+function sortedReports(data = book) {
+  return [...(data?.reports || [])].sort((a, b) => String(a.Week_Start).localeCompare(String(b.Week_Start)));
+}
+
+function reportIndexFor(date, data = book) {
+  const rows = sortedReports(data);
+  const index = rows.findIndex((row) => date >= row.Week_Start && date <= row.Week_End);
+  return index >= 0 ? index : Math.max(0, rows.length - 1);
+}
+
+function activeReport() {
+  const rows = sortedReports();
+  if (!rows.length) return null;
+  const index = tab === "reports" ? reportCursor : reportIndexFor(selectedDate);
+  return rows[Math.min(Math.max(index, 0), rows.length - 1)];
+}
+
+function weekTitle(report) {
+  const start = new Date(`${report.Week_Start}T12:00:00`);
+  const end = new Date(`${report.Week_End}T12:00:00`);
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return report.Report_ID || "Report";
+  if (start.getMonth() === end.getMonth() && start.getFullYear() === end.getFullYear()) {
+    const month = end.toLocaleDateString("en-IN", { month: "short" });
+    return `${start.getDate()}–${end.getDate()} ${month}`;
+  }
+  return `${formatDay(report.Week_Start)} – ${formatDay(report.Week_End)}`;
 }
 
 function total(rows, key) {
@@ -484,6 +629,9 @@ function iconRun() {
 }
 function iconFood() {
   return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 11h16M6 11c0 5 2 8 6 8s6-3 6-8M12 19v2M8 3c0 2.5 1 4 1 8M12 3v8M16 3c0 2.5-1 4-1 8"/></svg>`;
+}
+function iconReport() {
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19V5M4 19h16"/><path d="M7 15l3.5-4 2.5 2.5L18 8"/></svg>`;
 }
 function iconList() {
   return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 6h12M8 12h12M8 18h12"/><circle cx="4" cy="6" r="1" fill="currentColor"/><circle cx="4" cy="12" r="1" fill="currentColor"/><circle cx="4" cy="18" r="1" fill="currentColor"/></svg>`;

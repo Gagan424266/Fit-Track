@@ -225,7 +225,12 @@ h1 {
 }
 
 .split .fat { background: var(--move); }
-.split .lean { background: var(--exercise); }
+.split .lean, .split .protein { background: var(--exercise); }
+.split .carbs { background: var(--amber); }
+
+.meal-name { color: var(--text); font-weight: 650; }
+.session details { margin-top: 2px; }
+.session summary { color: var(--faint); font-size: 13px; cursor: pointer; }
 
 .session {
   display: grid;
@@ -268,9 +273,9 @@ h1 {
   right: 0;
   bottom: 0;
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 4px;
-  padding: 8px 12px calc(10px + env(safe-area-inset-bottom));
+  grid-template-columns: repeat(5, 1fr);
+  gap: 2px;
+  padding: 8px 6px calc(10px + env(safe-area-inset-bottom));
   background: rgba(0, 0, 0, 0.78);
   backdrop-filter: blur(18px);
   border-top: 0.5px solid #38383a;
@@ -281,9 +286,9 @@ h1 {
   justify-items: center;
   gap: 3px;
   color: var(--faint);
-  font-size: 10px;
+  font-size: 9px;
   font-weight: 650;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.02em;
   text-transform: uppercase;
   padding: 4px 0;
 }

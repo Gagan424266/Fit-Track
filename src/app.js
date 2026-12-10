@@ -1,13 +1,14 @@
 import { loadWorkbook, num } from "./sheet.js";
 
 const app = document.querySelector("#app");
-const CACHE_KEY = "fit-track-sheet-v2";
+const CACHE_KEY = "fit-track-sheet-v3";
 const MOVE_GOAL = 500;
 const STEP_GOAL = 10000;
 const TABS = [
   ["today", "Today", iconRings],
   ["body", "Body", iconBody],
   ["activity", "Activity", iconRun],
+  ["food", "Food", iconFood],
   ["log", "Log", iconList],
 ];
 
@@ -28,7 +29,7 @@ function render() {
       <header class="top">
         <div>
           <p class="eyebrow">${esc(tabLabel(tab))}</p>
-          <h1>${esc(view.day ? formatDay(view.day.Date) : "Fit-Track")}</h1>
+          <h1>${esc(view.date ? formatDay(view.date) : "Fit-Track")}</h1>
         </div>
         <div class="daybar">
           <button id="prev" type="button" aria-label="Previous day">‹</button>
@@ -60,6 +61,7 @@ function render() {
 function panels(view) {
   if (tab === "body") return bodyPanel(view);
   if (tab === "activity") return activityPanel(view);
+  if (tab === "food") return foodPanel(view);
   if (tab === "log") return logPanel(view);
   return todayPanel(view);
 }
@@ -143,6 +145,61 @@ function activityPanel(view) {
     </section>
     <h2 class="section-title">Sessions</h2>
     ${workouts.map(sessionCard).join("") || `<p class="empty">No workouts on this day.</p>`}
+  `;
+}
+
+function foodPanel(view) {
+  const meals = [...view.meals].sort((a, b) => mealMinutes(a.Time) - mealMinutes(b.Time));
+  const kcal = total(meals, "Calories_kcal") || num(view.day?.Food_Intake_kcal) || 0;
+  const protein = total(meals, "Protein_g") || num(view.day?.Protein_g) || 0;
+  const carbs = total(meals, "Carbs_g") || num(view.day?.Carbs_g) || 0;
+  const fat = total(meals, "Fat_g") || num(view.day?.Fat_g) || 0;
+  const macroKcal = protein * 4 + carbs * 4 + fat * 9 || 1;
+  return `
+    <section class="hero">
+      ${ringStack([
+        { color: "#1ee4e1", value: kcal, goal: view.intakeTarget },
+        { color: "#92e82a", value: protein, goal: view.proteinTarget },
+      ], fmt(kcal, 0), "kcal eaten")}
+      <ul class="legend">
+        ${legendItem("#1ee4e1", "Calories", `of ${fmt(view.intakeTarget, 0)}`, fmt(kcal, 0))}
+        ${legendItem("#92e82a", "Protein", `of ${fmt(view.proteinTarget, 0)} g`, `${fmt(protein, 1)} g`)}
+        ${legendItem("#ffd60a", "Carbs", "grams", `${fmt(carbs, 0)} g`)}
+        ${legendItem("#fa114f", "Fat", "grams", `${fmt(fat, 1)} g`)}
+      </ul>
+    </section>
+    <article class="card" style="margin-top:14px">
+      <h2>Macros</h2>
+      <div class="split" aria-hidden="true">
+        <span class="protein" style="width:${(protein * 4 / macroKcal) * 100}%"></span>
+        <span class="carbs" style="width:${(carbs * 4 / macroKcal) * 100}%"></span>
+        <span class="fat" style="width:${(fat * 9 / macroKcal) * 100}%"></span>
+      </div>
+      <p>${esc(fmt(protein, 1))} g protein · ${esc(fmt(carbs, 0))} g carbs · ${esc(fmt(fat, 1))} g fat</p>
+    </article>
+    <h2 class="section-title">Meals</h2>
+    ${meals.map(mealCard).join("") || `<p class="empty">No meals on this day.</p>`}
+  `;
+}
+
+function mealCard(row) {
+  const macros = [
+    num(row.Protein_g) != null ? `${fmt(row.Protein_g, 1)} g protein` : "",
+    num(row.Carbs_g) != null ? `${fmt(row.Carbs_g, 0)} g carbs` : "",
+    num(row.Fat_g) != null ? `${fmt(row.Fat_g, 1)} g fat` : "",
+  ].filter(Boolean).join(" · ");
+  return `
+    <article class="session">
+      <header>
+        <h3>${esc(row.Meal_Type || "Meal")}</h3>
+        <span class="kcal food">${esc(fmt(row.Calories_kcal, 0))} kcal</span>
+      </header>
+      <p class="meta">${esc(row.Time || "")}</p>
+      <p class="meal-name">${esc(row.Food_Item || "")}</p>
+      ${row.Portion_Details ? `<p>${esc(row.Portion_Details)}</p>` : ""}
+      ${macros ? `<p>${esc(macros)}</p>` : ""}
+      ${row.Notes ? `<details><summary>How this was estimated</summary><p>${esc(row.Notes)}</p></details>` : ""}
+    </article>
   `;
 }
 
@@ -242,6 +299,8 @@ function model() {
     latest,
     day,
     logs,
+    meals: (book?.food || []).filter((row) => row.Date === (day?.Date || selectedDate)),
+    date: day?.Date || selectedDate,
     weight: num(day?.Effective_Weight_kg) ?? num(profile.Latest_Weight_kg) ?? num(profile.Starting_Weight_kg),
     fat: num(day?.Effective_BodyFat_Pct) ?? num(profile.Latest_BodyFat_Pct),
     waistCm,
@@ -271,10 +330,11 @@ async function sync() {
   try {
     book = await loadWorkbook();
     sessionStorage.setItem(CACHE_KEY, JSON.stringify(book));
-    if (!datesIn(book.summary).includes(selectedDate)) selectedDate = latestDate(book);
+    if (!bookDates(book).includes(selectedDate)) selectedDate = latestDate(book);
     const when = new Date(book.fetchedAt).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" });
     const dayWord = book.summary.length === 1 ? "day" : "days";
-    banner = `Synced ${when} · ${book.summary.length} ${dayWord} · ${book.logs.length} rows`;
+    const meals = book.food?.length || 0;
+    banner = `Synced ${when} · ${book.summary.length} ${dayWord} · ${meals} meal${meals === 1 ? "" : "s"}`;
     warn = false;
   } catch (error) {
     banner = error?.message || "The sheet did not load. Share it as anyone with the link can view, then sync again.";
@@ -286,7 +346,7 @@ async function sync() {
 }
 
 function shift(delta) {
-  const dates = datesIn(book?.summary || []);
+  const dates = bookDates();
   const next = dates[dates.indexOf(selectedDate) + delta];
   if (!next) return;
   selectedDate = next;
@@ -345,8 +405,24 @@ function datesIn(rows) {
   return [...new Set((rows || []).map((row) => row.Date).filter(Boolean))].sort();
 }
 
+function bookDates(data = book) {
+  return datesIn([...(data?.summary || []), ...(data?.food || [])]);
+}
+
 function latestDate(data) {
-  return datesIn(data?.summary || []).at(-1) || "";
+  return bookDates(data).at(-1) || "";
+}
+
+function total(rows, key) {
+  return (rows || []).reduce((sum, row) => sum + (num(row[key]) || 0), 0);
+}
+
+function mealMinutes(time) {
+  const match = String(time || "").match(/(\d+):(\d+)\s*(AM|PM)/i);
+  if (!match) return 0;
+  let hour = Number(match[1]) % 12;
+  if (match[3].toUpperCase() === "PM") hour += 12;
+  return hour * 60 + Number(match[2]);
 }
 
 function latestRow(rows) {
@@ -405,6 +481,9 @@ function iconBody() {
 }
 function iconRun() {
   return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="14" cy="5" r="2"/><path d="M6 21l4-6 3 2 4-6M8 10l3 1 4-2 3 1"/></svg>`;
+}
+function iconFood() {
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 11h16M6 11c0 5 2 8 6 8s6-3 6-8M12 19v2M8 3c0 2.5 1 4 1 8M12 3v8M16 3c0 2.5-1 4-1 8"/></svg>`;
 }
 function iconList() {
   return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 6h12M8 12h12M8 18h12"/><circle cx="4" cy="6" r="1" fill="currentColor"/><circle cx="4" cy="12" r="1" fill="currentColor"/><circle cx="4" cy="18" r="1" fill="currentColor"/></svg>`;

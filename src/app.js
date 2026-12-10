@@ -1,467 +1,253 @@
-import { analyzeSession, dayEnergy, referenceRates } from "./formulas.js";
-import { addManual, importPayload, loadState, logsOn, saveState, workoutToSession } from "./store.js";
+import { loadWorkbook, num } from "./sheet.js";
 
 const app = document.querySelector("#app");
-let state = loadState();
-let selectedDate = todayISO();
-let banner = { text: "", warn: false };
+const CACHE_KEY = "fit-track-sheet-v2";
 
-const channel = typeof BroadcastChannel === "undefined" ? null : new BroadcastChannel("fit-track");
-if (channel) {
-  channel.onmessage = () => {
-    state = loadState();
-    render();
-  };
-}
+let book = readCache();
+let selectedDate = latestDate(book);
+let banner = book ? "" : "Loading the sheet…";
+let warn = false;
+let syncing = false;
 
-consumeHash();
 render();
-
-function consumeHash() {
-  if (!location.hash.startsWith("#log=")) return;
-  const encoded = location.hash.slice(5);
-  history.replaceState(null, "", location.pathname + location.search);
-  let payload;
-  try {
-    payload = JSON.parse(decodeURIComponent(encoded));
-  } catch {
-    banner = { text: "The log link could not be read.", warn: true };
-    return;
-  }
-  applyImport(payload);
-}
-
-function applyImport(payload) {
-  const result = importPayload(state, payload);
-  state = result.state;
-  saveState(state);
-  if (channel) channel.postMessage("updated");
-  const dates = payload.entries?.map((entry) => String(entry.date || "").slice(0, 10)).filter(Boolean) || [];
-  if (dates.length) selectedDate = dates[dates.length - 1];
-  banner = {
-    text: result.messages.join(" ") || (result.added ? `Saved ${result.added}.` : "Saved."),
-    warn: result.added === 0,
-  };
-}
+sync();
 
 function render() {
-  const dayLogs = logsOn(state.logs, selectedDate);
-  const meals = dayLogs.filter((item) => item.kind === "meal");
-  const workouts = dayLogs.filter((item) => item.kind === "workout");
-  const bodies = dayLogs.filter((item) => item.kind === "body");
-  const eaten = meals.reduce((sum, meal) => sum + meal.kcal, 0);
-  const protein = meals.reduce((sum, meal) => sum + meal.proteinG, 0);
-  const burns = workouts.map((workout) => ({ workout, burn: analyzeSession(workoutToSession(workout)) }));
-  const net = burns.reduce((sum, item) => sum + (item.burn.ok ? item.burn.netKcal : 0), 0);
-  const gross = burns.reduce((sum, item) => sum + (item.burn.ok ? item.burn.grossKcal : 0), 0);
-  const energy = dayEnergy({
-    weightKg: state.profile.weightKg,
-    bodyFatPct: state.profile.bodyFatPct,
-    netKcal: net,
-    eatenKcal: meals.length ? eaten : null,
-  });
-  const rates = referenceRates(state.profile.weightKg, state.profile.bodyFatPct);
-  const pageUrl = location.origin + location.pathname;
+  const profile = book?.profile || {};
+  const latest = latestRow(book?.summary || []);
+  const day = (book?.summary || []).find((row) => row.Date === selectedDate) || latest;
+  const logs = (book?.logs || []).filter((row) => row.Date === selectedDate);
+  const dates = datesIn(book?.summary || []);
+  const weight = num(day?.Effective_Weight_kg) ?? num(profile.Latest_Weight_kg) ?? num(profile.Starting_Weight_kg);
+  const fat = num(day?.Effective_BodyFat_Pct) ?? num(profile.Latest_BodyFat_Pct);
+  const waistCm = num(day?.Effective_Waist_cm) ?? num(profile.Latest_Waist_cm);
+  const startWeight = num(profile.Starting_Weight_kg) ?? 85.5;
+  const targetWeight = num(profile.Target_Weight_kg) ?? 71;
+  const startFat = num(profile.Starting_BodyFat_Pct) ?? 27.8;
+  const targetFat = num(profile.Target_BodyFat_Pct) ?? 13;
+  const startWaist = num(profile.Starting_Waist_cm) ?? 104.14;
+  const healthyWaist = num(profile.Target_Waist_Healthy_cm) ?? 88.9;
+  const absWaist = num(profile.Target_Waist_Abs_cm) ?? 81.3;
+  const intakeTarget = num(profile.Target_Intake_kcal) ?? 2000;
+  const proteinTarget = num(profile.Target_Protein_g) ?? 135;
+  const heightCm = num(profile.Height_cm) ?? 177.8;
+  const deficit = sum(book?.summary, "Net_Deficit_kcal");
+  const fatLossG = sum(book?.summary, "Est_Fat_Loss_g");
+  const whtr = num(day?.Waist_to_Height_Ratio) ?? (waistCm != null ? waistCm / heightCm : null);
+  const bmi = num(day?.BMI) ?? num(profile.Current_BMI);
 
   app.innerHTML = `
     <main class="app">
       <header class="top">
         <div>
           <h1>Fit-Track</h1>
-          <p class="lede">${esc(state.profile.weightKg)} kg · ${esc(state.profile.bodyFatPct)}% fat · target ${esc(state.profile.targetKcal)} kcal</p>
+          <p class="lede">${line([
+            weight != null ? `${fmt(weight, 1)} kg` : "",
+            fat != null ? `${fmt(fat, 1)}% fat` : "",
+            waistCm != null ? `${fmt(inches(waistCm), 1)} in waist` : "",
+          ])}</p>
         </div>
-        <div class="day-switch">
-          <button class="icon-btn" id="prev" type="button" aria-label="Previous day">←</button>
-          <strong>${esc(formatDay(selectedDate))}</strong>
-          <button class="icon-btn" id="next" type="button" aria-label="Next day">→</button>
-        </div>
+        <button class="btn" id="sync" type="button" ${syncing ? "disabled" : ""}>${syncing ? "Syncing…" : "Sync"}</button>
       </header>
-
-      ${banner.text ? `<p class="banner${banner.warn ? " warn" : ""}">${esc(banner.text)}</p>` : ""}
-
-      <section class="grid">
-        <article class="card stat">
-          <span class="label">Eaten</span>
-          <strong>${meals.length ? esc(Math.round(eaten)) : "—"}</strong>
-          <em>${meals.length ? `${esc(Math.round(protein))} / ${esc(state.profile.proteinTargetG)} g protein` : "No meals yet"}</em>
-        </article>
-        <article class="card stat">
-          <span class="label">Net burn</span>
-          <strong>${workouts.length ? esc(Math.round(net)) : "—"}</strong>
-          <em>${workouts.length ? `${esc(Math.round(gross))} gross` : "No workouts yet"}</em>
-        </article>
-        <article class="card stat">
-          <span class="label">True deficit</span>
-          <strong>${energy.deficit == null ? "—" : esc(Math.round(energy.deficit))}</strong>
-          <em>${energy.tdee == null ? "Need body fat for maintenance" : `Maintenance ${esc(Math.round(energy.tdee))}`}</em>
-        </article>
-      </section>
-
-      <section class="stack">
-        <article class="card">
-          <h2>Page link for Gemini</h2>
-          <p class="formula">In the Gemini app, say log and paste a watch screenshot or a meal. Open the link Gemini sends on this same phone. This browser is the saved copy. A computer and a phone do not share logs.</p>
-          <div class="link-box">
-            <code id="page-url">${esc(pageUrl)}</code>
-            <button class="btn" id="copy" type="button">Copy</button>
-          </div>
-          <div class="actions" style="margin-top:10px">
-            <button class="btn-ghost" id="refresh" type="button">Refresh</button>
-          </div>
-        </article>
-
-        ${burns.map(({ workout, burn }) => workoutCard(workout, burn)).join("")}
-        ${meals.map(mealCard).join("")}
-        ${bodies.map(bodyCard).join("")}
-        ${dayLogs.length === 0 ? `<article class="card"><p class="formula">Nothing saved for this day.</p></article>` : ""}
-
-        <article class="card">
-          <h2>At ${esc(state.profile.weightKg)} kg these are the old per-km numbers</h2>
-          <p class="formula">44 and 63 were the walk result at 85.5 kg and 4.55 km/h. 84 and 93 were the run result at 85.5 kg and 8.2 km/h. Net is the extra burn. Gross also includes resting burn while you move. A new weight or pace produces a new result.</p>
-          <div class="ref">
-            <div>
-              <span class="label">Walk, 1 km at 4.55 km/h</span>
-              <strong>${esc(Math.round(rates.walk.netKcal))} net · ${esc(Math.round(rates.walk.grossKcal))} gross</strong>
-            </div>
-            <div>
-              <span class="label">Run, 1 km at 8.2 km/h</span>
-              <strong>${esc(Math.round(rates.run.netKcal))} net · ${esc(Math.round(rates.run.grossKcal))} gross</strong>
-            </div>
-          </div>
-        </article>
-
-        <details class="card">
-          <summary>Paste a Gemini log</summary>
-          <form class="form" id="paste-form">
-            <label>FITLOG JSON
-              <textarea id="paste" placeholder='{"v":1,"id":"...","entries":[...]}'></textarea>
-            </label>
-            <button class="btn" type="submit">Save log</button>
-          </form>
-        </details>
-
-        <details class="card">
-          <summary>Add on this page</summary>
-          <form class="form" id="workout-form">
-            <div class="inline">
-              <label>Activity
-                <select id="activity"><option value="walk">Walk</option><option value="run">Run</option></select>
-              </label>
-              <label>Date
-                <input id="w-date" type="date" value="${esc(selectedDate)}" />
-              </label>
-            </div>
-            <div class="inline">
-              <label>Distance (km)
-                <input id="distance" inputmode="decimal" required />
-              </label>
-              <label>Time (12:30 or minutes)
-                <input id="duration" required />
-              </label>
-            </div>
-            <div class="inline">
-              <label>Avg heart rate
-                <input id="hr" inputmode="numeric" />
-              </label>
-              <label>Elevation gain (m)
-                <input id="elev" inputmode="decimal" />
-              </label>
-            </div>
-            <button class="btn" type="submit">Add workout</button>
-          </form>
-          <form class="form" id="meal-form">
-            <label>Meal
-              <input id="meal-name" required />
-            </label>
-            <div class="inline">
-              <label>Calories
-                <input id="meal-kcal" inputmode="numeric" required />
-              </label>
-              <label>Protein (g)
-                <input id="meal-protein" inputmode="decimal" />
-              </label>
-            </div>
-            <button class="btn" type="submit">Add meal</button>
-          </form>
-          <form class="form" id="body-form">
-            <div class="inline">
-              <label>Weight (kg)
-                <input id="body-weight" inputmode="decimal" value="${esc(state.profile.weightKg)}" />
-              </label>
-              <label>Waist (cm)
-                <input id="body-waist" inputmode="decimal" />
-              </label>
-            </div>
-            <button class="btn" type="submit">Save weight</button>
-          </form>
-        </details>
-
-        <details class="card">
-          <summary>Profile</summary>
-          <form class="form" id="profile-form">
-            <div class="inline">
-              <label>Age
-                <input name="age" type="number" value="${esc(state.profile.age)}" />
-              </label>
-              <label>Height (cm)
-                <input name="heightCm" type="number" value="${esc(state.profile.heightCm)}" />
-              </label>
-            </div>
-            <div class="inline">
-              <label>Weight (kg)
-                <input name="weightKg" inputmode="decimal" value="${esc(state.profile.weightKg)}" />
-              </label>
-              <label>Body fat %
-                <input name="bodyFatPct" inputmode="decimal" value="${esc(state.profile.bodyFatPct)}" />
-              </label>
-            </div>
-            <div class="inline">
-              <label>VO2 max
-                <input name="vo2max" inputmode="decimal" value="${esc(state.profile.vo2max)}" />
-              </label>
-              <label>Intake target
-                <input name="targetKcal" type="number" value="${esc(state.profile.targetKcal)}" />
-              </label>
-            </div>
-            <label>Protein target (g)
-              <input name="proteinTargetG" type="number" value="${esc(state.profile.proteinTargetG)}" />
-            </label>
-            <div class="actions">
-              <button class="btn" type="submit">Save profile</button>
-              <button class="btn-ghost" id="export" type="button">Download backup</button>
-              <button class="btn-ghost" id="clear" type="button">Clear this browser</button>
-            </div>
-          </form>
-          <form class="form" id="import-file">
-            <label>Restore a backup
-              <input id="backup" type="file" accept="application/json" />
-            </label>
-          </form>
-        </details>
-      </section>
+      ${banner ? `<p class="banner${warn ? " warn" : ""}">${esc(banner)}</p>` : ""}
+      ${book ? bodyCard({
+        weight, fat, waistCm, startWeight, targetWeight, startFat, targetFat, startWaist, healthyWaist, absWaist, whtr, bmi, heightCm, latest, profile,
+      }) : ""}
+      ${book ? totalsCard(deficit, fatLossG, book.summary.length) : ""}
+      ${book ? dayBlock({ day, logs, dates, intakeTarget, proteinTarget }) : ""}
     </main>
   `;
-
-  document.querySelector("#prev").onclick = () => shiftDay(-1);
-  document.querySelector("#next").onclick = () => shiftDay(1);
-  document.querySelector("#copy").onclick = copyUrl;
-  document.querySelector("#refresh").onclick = () => {
-    state = loadState();
-    banner = { text: "Showing logs saved in this browser.", warn: false };
-    render();
-  };
-  document.querySelector("#paste-form").onsubmit = (event) => {
-    event.preventDefault();
-    try {
-      applyImport(JSON.parse(document.querySelector("#paste").value));
-    } catch {
-      banner = { text: "That paste was not valid JSON.", warn: true };
-    }
-    render();
-  };
-  document.querySelector("#workout-form").onsubmit = (event) => {
-    event.preventDefault();
-    const result = addManual(state, {
-      kind: "workout",
-      date: document.querySelector("#w-date").value,
-      activity: document.querySelector("#activity").value,
-      distance_km: document.querySelector("#distance").value,
-      duration_min: document.querySelector("#duration").value,
-      hr_avg: document.querySelector("#hr").value,
-      elevation_gain_m: document.querySelector("#elev").value,
-      weight_kg: state.profile.weightKg,
-    });
-    state = result.state;
-    saveState(state);
-    if (channel) channel.postMessage("updated");
-    banner = { text: result.messages.join(" ") || "Workout saved.", warn: result.added === 0 };
-    const workoutDate = document.querySelector("#w-date").value;
-    if (workoutDate) selectedDate = workoutDate;
-    render();
-  };
-  document.querySelector("#meal-form").onsubmit = (event) => {
-    event.preventDefault();
-    const result = addManual(state, {
-      kind: "meal",
-      date: selectedDate,
-      name: document.querySelector("#meal-name").value,
-      kcal: document.querySelector("#meal-kcal").value,
-      protein_g: document.querySelector("#meal-protein").value,
-    });
-    state = result.state;
-    saveState(state);
-    if (channel) channel.postMessage("updated");
-    banner = { text: result.messages.join(" ") || "Meal saved.", warn: result.added === 0 };
-    render();
-  };
-  document.querySelector("#body-form").onsubmit = (event) => {
-    event.preventDefault();
-    const result = addManual(state, {
-      kind: "body",
-      date: selectedDate,
-      weight_kg: document.querySelector("#body-weight").value,
-      waist_cm: document.querySelector("#body-waist").value,
-    });
-    state = result.state;
-    saveState(state);
-    if (channel) channel.postMessage("updated");
-    banner = { text: result.messages.join(" ") || "Weight saved.", warn: result.added === 0 };
-    render();
-  };
-  document.querySelector("#profile-form").onsubmit = (event) => {
-    event.preventDefault();
-    const data = new FormData(event.target);
-    state = {
-      ...state,
-      profile: {
-        ...state.profile,
-        age: Number(data.get("age")),
-        heightCm: Number(data.get("heightCm")),
-        weightKg: Number(data.get("weightKg")),
-        bodyFatPct: Number(data.get("bodyFatPct")),
-        vo2max: Number(data.get("vo2max")),
-        targetKcal: Number(data.get("targetKcal")),
-        proteinTargetG: Number(data.get("proteinTargetG")),
-      },
-    };
-    saveState(state);
-    banner = { text: "Profile saved. New workouts use this weight. Saved workouts keep the weight they were logged with.", warn: false };
-    render();
-  };
-  document.querySelector("#export").onclick = exportBackup;
-  document.querySelector("#clear").onclick = () => {
-    if (!confirm("Clear every log saved in this browser?")) return;
-    localStorage.removeItem("fit-track-v1");
-    state = loadState();
-    banner = { text: "Cleared logs in this browser.", warn: false };
-    render();
-  };
-  document.querySelector("#backup").onchange = async (event) => {
-    const file = event.target.files?.[0];
-    if (!file) return;
-    try {
-      const parsed = JSON.parse(await file.text());
-      if (!parsed.profile || !Array.isArray(parsed.logs)) throw new Error("bad");
-      state = {
-        profile: { ...state.profile, ...parsed.profile },
-        logs: parsed.logs,
-        imports: Array.isArray(parsed.imports) ? parsed.imports : [],
-      };
-      saveState(state);
-      banner = { text: "Backup restored in this browser.", warn: false };
-    } catch {
-      banner = { text: "That file is not a Fit-Track backup.", warn: true };
-    }
-    render();
-  };
+  document.querySelector("#sync").onclick = () => sync();
+  document.querySelector("#prev")?.addEventListener("click", () => shift(-1));
+  document.querySelector("#next")?.addEventListener("click", () => shift(1));
 }
 
-function workoutCard(workout, burn) {
-  const title = workout.activity === "run" ? "Run" : "Walk";
-  const when = workout.startedAt ? ` · ${esc(workout.startedAt.slice(11, 16))}` : "";
-  if (!burn.ok) return `<article class="card entry"><p>${esc(burn.error)}</p></article>`;
-  const watch = workout.watchKcal == null ? "" : `<span>Watch ${esc(Math.round(workout.watchKcal))}</span>`;
+function bodyCard(view) {
+  const weightPct = progress(view.startWeight, view.weight, view.targetWeight);
+  const fatPct = progress(view.startFat, view.fat, view.targetFat);
+  const waistPct = progress(view.startWaist, view.waistCm, view.absWaist);
+  const fatMass = num(view.latest?.Fat_Mass_kg) ?? num(view.profile.Current_Fat_Mass_kg);
+  const leanMass = num(view.latest?.Lean_Mass_kg) ?? num(view.profile.Current_Lean_Mass_kg);
   return `
-    <article class="card entry">
-      <header>
-        <strong>${title}${when}</strong>
-        <span class="kcal">${esc(Math.round(burn.netKcal))} net</span>
-      </header>
-      <p class="formula">${esc(round2(workout.distanceKm))} km · ${esc(round1(burn.speedKmh))} km/h · ${esc(round1(workout.weightKg))} kg</p>
-      <div class="split">
-        <span>${esc(Math.round(burn.grossKcal))} gross</span>
-        <span>${esc(Math.round(burn.restKcal))} resting</span>
-        ${watch}
+    <section class="stack">
+      <article class="card">
+        <h2>Toward ${fmt(view.targetWeight, 1)} kg and ${fmt(view.targetFat, 1)}% fat</h2>
+        ${meter("Weight", `${fmt(view.weight, 1)} kg`, `${fmt(view.startWeight, 1)} → ${fmt(view.targetWeight, 1)} kg`, weightPct)}
+        ${meter("Body fat", `${fmt(view.fat, 1)}%`, `${fmt(view.startFat, 1)}% → ${fmt(view.targetFat, 1)}%`, fatPct)}
+        ${meter("Waist", `${fmt(inches(view.waistCm), 1)} in · ${fmt(view.waistCm, 2)} cm`, `Abs line ${fmt(inches(view.absWaist), 1)} in · ${fmt(view.absWaist, 1)} cm`, waistPct)}
+        <div class="ref">
+          <div><span class="label">Waist to height</span><strong>${fmt(view.whtr, 3)}</strong><span class="formula">Healthy is under 0.500 · ${fmt(inches(view.healthyWaist), 1)} in / ${fmt(view.healthyWaist, 1)} cm</span></div>
+          <div><span class="label">BMI</span><strong>${fmt(view.bmi, 2)}</strong><span class="formula">Height ${feetInches(view.heightCm)} · ${fmt(view.heightCm, 1)} cm</span></div>
+          <div><span class="label">Fat mass</span><strong>${fmt(fatMass, 2)} kg</strong></div>
+          <div><span class="label">Lean mass</span><strong>${fmt(leanMass, 2)} kg</strong></div>
+        </div>
+      </article>
+    </section>
+  `;
+}
+
+function totalsCard(deficit, fatLossG, days) {
+  return `
+    <article class="card">
+      <h2>Since the log started</h2>
+      <div class="ref">
+        <div><span class="label">Days</span><strong>${esc(days)}</strong></div>
+        <div><span class="label">Logged deficit</span><strong>${fmt(deficit, 0)} kcal</strong></div>
+        <div><span class="label">Estimated fat loss</span><strong>${fmt(fatLossG, 0)} g</strong><span class="formula">${fmt((fatLossG || 0) / 1000, 2)} kg from the sheet</span></div>
       </div>
-      <p class="formula">${esc(burn.formula)}</p>
-      ${burn.note ? `<p class="formula">${esc(burn.note)}</p>` : ""}
     </article>
   `;
 }
 
-function mealCard(meal) {
+function dayBlock({ day, logs, dates, intakeTarget, proteinTarget }) {
+  if (!day) return `<article class="card"><p class="formula">The sheet has no daily rows yet.</p></article>`;
+  const food = num(day.Food_Intake_kcal);
+  return `
+    <section class="stack">
+      <div class="day-switch">
+        <button class="icon-btn" id="prev" type="button" aria-label="Previous day">←</button>
+        <strong>${esc(formatDay(day.Date))}</strong>
+        <button class="icon-btn" id="next" type="button" aria-label="Next day">→</button>
+      </div>
+      <section class="grid">
+        <article class="card stat"><span class="label">Eaten</span><strong>${fmt(food, 0)}</strong><em>${food ? `of ${fmt(intakeTarget, 0)} kcal` : "No food logged"}</em></article>
+        <article class="card stat"><span class="label">Protein</span><strong>${fmt(day.Protein_g, 0)}</strong><em>of ${fmt(proteinTarget, 0)} g</em></article>
+        <article class="card stat"><span class="label">Net burn</span><strong>${fmt(day.Net_Active_Burn_kcal, 0)}</strong><em>${fmt(day.Gross_Burn_kcal, 0)} gross · watch ${fmt(day.Watch_Burn_kcal, 0)}</em></article>
+        <article class="card stat"><span class="label">Deficit</span><strong>${fmt(day.Net_Deficit_kcal, 0)}</strong><em>Maintenance ${fmt(day.True_TDEE_kcal, 0)}</em></article>
+        <article class="card stat"><span class="label">Walk</span><strong>${fmt(day.Walk_km, 2)}</strong><em>km</em></article>
+        <article class="card stat"><span class="label">Run</span><strong>${fmt(day.Run_km, 2)}</strong><em>km · ${fmt(day.Total_Steps, 0)} steps</em></article>
+      </section>
+      ${logs.map(logCard).join("") || `<article class="card"><p class="formula">No raw rows for this day.</p></article>`}
+    </section>
+  `;
+}
+
+function logCard(row) {
+  const type = String(row.Type || "").toUpperCase();
+  const title = row.Activity_or_Meal || type || "Entry";
+  const bits = [];
+  if (num(row.Distance_km) != null) bits.push(`${fmt(row.Distance_km, 2)} km`);
+  if (num(row.Duration_min) != null) bits.push(`${fmt(row.Duration_min, 1)} min`);
+  if (num(row.Avg_Speed_kmh) != null) bits.push(`${fmt(row.Avg_Speed_kmh, 1)} km/h`);
+  if (num(row.Avg_HR_bpm) != null) bits.push(`${fmt(row.Avg_HR_bpm, 0)} bpm`);
+  if (num(row.Steps) != null) bits.push(`${fmt(row.Steps, 0)} steps`);
+  const food = num(row.Food_Calories_kcal);
+  const right = type === "MEAL" || (food != null && food > 0)
+    ? `${fmt(food, 0)} kcal`
+    : `${fmt(row.Calc_Net_Burn_kcal, 0)} net`;
   return `
     <article class="card entry">
       <header>
-        <strong>${esc(meal.name)}</strong>
-        <span class="kcal">${esc(Math.round(meal.kcal))} kcal</span>
+        <strong>${esc(title)}${row.Time ? ` · ${esc(row.Time)}` : ""}</strong>
+        <span class="kcal">${esc(right)}</span>
       </header>
-      <p class="formula">${esc(round1(meal.proteinG))} g protein</p>
+      ${bits.length ? `<p class="formula">${esc(bits.join(" · "))}</p>` : ""}
+      ${num(row.Calc_Gross_Burn_kcal) != null && type !== "MEAL" ? `<p class="formula">Gross ${esc(fmt(row.Calc_Gross_Burn_kcal, 0))} · watch ${esc(fmt(row.Watch_Calories_kcal, 0))}${num(row.Protein_g) ? ` · ${esc(fmt(row.Protein_g, 0))} g protein` : ""}</p>` : ""}
+      ${row.Details ? `<p class="formula">${esc(row.Details)}</p>` : ""}
+      ${row.Notes ? `<p class="formula">${esc(row.Notes)}</p>` : ""}
     </article>
   `;
 }
 
-function bodyCard(body) {
-  const bits = [];
-  if (body.weightKg != null) bits.push(`${round1(body.weightKg)} kg`);
-  if (body.waistCm != null) bits.push(`waist ${round1(body.waistCm)} cm`);
-  if (body.bodyFatPct != null) bits.push(`watch fat ${round1(body.bodyFatPct)}%`);
+function meter(label, value, caption, pct) {
+  const width = Math.max(0, Math.min(100, pct || 0));
   return `
-    <article class="card entry">
-      <header><strong>Body check</strong></header>
-      <p class="formula">${esc(bits.join(" · "))}</p>
-    </article>
+    <div class="meter">
+      <div class="meter-top"><span>${esc(label)}</span><strong>${esc(value)}</strong></div>
+      <div class="bar" aria-hidden="true"><span style="width:${width}%"></span></div>
+      <p class="formula">${esc(caption)} · ${esc(Math.round(width))}% of the way</p>
+    </div>
   `;
 }
 
-function shiftDay(delta) {
-  const date = new Date(`${selectedDate}T12:00:00`);
-  date.setDate(date.getDate() + delta);
-  selectedDate = toISODate(date);
-  banner = { text: "", warn: false };
+async function sync() {
+  if (syncing) return;
+  syncing = true;
+  banner = book ? "Syncing the sheet…" : "Loading the sheet…";
+  warn = false;
   render();
-}
-
-function copyUrl() {
-  const url = location.origin + location.pathname;
-  if (navigator.clipboard?.writeText) {
-    navigator.clipboard.writeText(url).then(
-      () => {
-        banner = { text: "Page link copied.", warn: false };
-        render();
-      },
-      () => {
-        banner = { text: url, warn: false };
-        render();
-      },
-    );
-    return;
+  try {
+    book = await loadWorkbook();
+    sessionStorage.setItem(CACHE_KEY, JSON.stringify(book));
+    if (!datesIn(book.summary).includes(selectedDate)) selectedDate = latestDate(book);
+    const when = new Date(book.fetchedAt).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" });
+    const dayWord = book.summary.length === 1 ? "day" : "days";
+    banner = `Synced at ${when}. ${book.summary.length} ${dayWord}, ${book.logs.length} rows.`;
+    warn = false;
+  } catch (error) {
+    banner = error?.message || "The sheet did not load. Share Gagan_Fitness_DB as anyone with the link can view, then tap Sync.";
+    warn = true;
+  } finally {
+    syncing = false;
+    render();
   }
-  banner = { text: url, warn: false };
+}
+
+function shift(delta) {
+  const dates = datesIn(book?.summary || []);
+  const index = dates.indexOf(selectedDate);
+  const next = dates[index + delta];
+  if (!next) return;
+  selectedDate = next;
+  banner = "";
   render();
 }
 
-function exportBackup() {
-  const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = `fit-track-${todayISO()}.json`;
-  link.click();
-  URL.revokeObjectURL(url);
+function readCache() {
+  try {
+    const raw = sessionStorage.getItem(CACHE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
 }
 
-function todayISO() {
-  return toISODate(new Date());
+function datesIn(rows) {
+  return [...new Set(rows.map((row) => row.Date).filter(Boolean))].sort();
 }
 
-function toISODate(date) {
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
-  return `${date.getFullYear()}-${month}-${day}`;
+function latestDate(data) {
+  const dates = datesIn(data?.summary || []);
+  return dates[dates.length - 1] || "";
+}
+
+function latestRow(rows) {
+  const date = datesIn(rows).at(-1);
+  return rows.find((row) => row.Date === date) || null;
+}
+
+function sum(rows, key) {
+  return (rows || []).reduce((total, row) => total + (num(row[key]) || 0), 0);
+}
+
+function progress(start, current, target) {
+  if (start == null || current == null || target == null || start === target) return 0;
+  return ((start - current) / (start - target)) * 100;
+}
+
+function inches(cm) {
+  return cm == null ? null : cm / 2.54;
+}
+
+function feetInches(cm) {
+  const total = Math.round(cm / 2.54);
+  return `${Math.floor(total / 12)} ft ${total % 12} in`;
+}
+
+function line(parts) {
+  return parts.filter(Boolean).join(" · ");
+}
+
+function fmt(value, digits) {
+  const n = num(value);
+  if (n == null) return "—";
+  return n.toLocaleString("en-IN", { minimumFractionDigits: digits, maximumFractionDigits: digits });
 }
 
 function formatDay(iso) {
   const date = new Date(`${iso}T12:00:00`);
+  if (Number.isNaN(date.getTime())) return iso || "—";
   return date.toLocaleDateString("en-IN", { day: "numeric", month: "short" });
-}
-
-function round1(n) {
-  return Math.round(Number(n) * 10) / 10;
-}
-
-function round2(n) {
-  return Math.round(Number(n) * 100) / 100;
 }
 
 function esc(value) {

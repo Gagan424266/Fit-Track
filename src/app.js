@@ -2,9 +2,18 @@ import { loadWorkbook, num } from "./sheet.js";
 
 const app = document.querySelector("#app");
 const CACHE_KEY = "fit-track-sheet-v2";
+const MOVE_GOAL = 500;
+const STEP_GOAL = 10000;
+const TABS = [
+  ["today", "Today", iconRings],
+  ["body", "Body", iconBody],
+  ["activity", "Activity", iconRun],
+  ["log", "Log", iconList],
+];
 
 let book = readCache();
 let selectedDate = latestDate(book);
+let tab = "today";
 let banner = book ? "" : "Loading the sheet…";
 let warn = false;
 let syncing = false;
@@ -13,157 +22,250 @@ render();
 sync();
 
 function render() {
-  const profile = book?.profile || {};
-  const latest = latestRow(book?.summary || []);
-  const day = (book?.summary || []).find((row) => row.Date === selectedDate) || latest;
-  const logs = (book?.logs || []).filter((row) => row.Date === selectedDate);
-  const dates = datesIn(book?.summary || []);
-  const weight = num(day?.Effective_Weight_kg) ?? num(profile.Latest_Weight_kg) ?? num(profile.Starting_Weight_kg);
-  const fat = num(day?.Effective_BodyFat_Pct) ?? num(profile.Latest_BodyFat_Pct);
-  const waistCm = num(day?.Effective_Waist_cm) ?? num(profile.Latest_Waist_cm);
-  const startWeight = num(profile.Starting_Weight_kg) ?? 85.5;
-  const targetWeight = num(profile.Target_Weight_kg) ?? 71;
-  const startFat = num(profile.Starting_BodyFat_Pct) ?? 27.8;
-  const targetFat = num(profile.Target_BodyFat_Pct) ?? 13;
-  const startWaist = num(profile.Starting_Waist_cm) ?? 104.14;
-  const healthyWaist = num(profile.Target_Waist_Healthy_cm) ?? 88.9;
-  const absWaist = num(profile.Target_Waist_Abs_cm) ?? 81.3;
-  const intakeTarget = num(profile.Target_Intake_kcal) ?? 2000;
-  const proteinTarget = num(profile.Target_Protein_g) ?? 135;
-  const heightCm = num(profile.Height_cm) ?? 177.8;
-  const deficit = sum(book?.summary, "Net_Deficit_kcal");
-  const fatLossG = sum(book?.summary, "Est_Fat_Loss_g");
-  const whtr = num(day?.Waist_to_Height_Ratio) ?? (waistCm != null ? waistCm / heightCm : null);
-  const bmi = num(day?.BMI) ?? num(profile.Current_BMI);
-
+  const view = model();
   app.innerHTML = `
     <main class="app">
       <header class="top">
         <div>
-          <h1>Fit-Track</h1>
-          <p class="lede">${line([
-            weight != null ? `${fmt(weight, 1)} kg` : "",
-            fat != null ? `${fmt(fat, 1)}% fat` : "",
-            waistCm != null ? `${fmt(inches(waistCm), 1)} in waist` : "",
-          ])}</p>
+          <p class="eyebrow">${esc(tabLabel(tab))}</p>
+          <h1>${esc(view.day ? formatDay(view.day.Date) : "Fit-Track")}</h1>
         </div>
-        <button class="btn" id="sync" type="button" ${syncing ? "disabled" : ""}>${syncing ? "Syncing…" : "Sync"}</button>
+        <div class="daybar">
+          <button id="prev" type="button" aria-label="Previous day">‹</button>
+          <button class="sync${syncing ? " spin" : ""}" id="sync" type="button" aria-label="Sync" ${syncing ? "disabled" : ""}>${iconSync()}</button>
+          <button id="next" type="button" aria-label="Next day">›</button>
+        </div>
       </header>
       ${banner ? `<p class="banner${warn ? " warn" : ""}">${esc(banner)}</p>` : ""}
-      ${book ? bodyCard({
-        weight, fat, waistCm, startWeight, targetWeight, startFat, targetFat, startWaist, healthyWaist, absWaist, whtr, bmi, heightCm, latest, profile,
-      }) : ""}
-      ${book ? totalsCard(deficit, fatLossG, book.summary.length) : ""}
-      ${book ? dayBlock({ day, logs, dates, intakeTarget, proteinTarget }) : ""}
+      <div class="panel">${book ? panels(view) : `<p class="empty">${esc(banner || "Waiting for the sheet.")}</p>`}</div>
+      <nav class="tabs">${TABS.map(([id, label, icon]) => `
+        <button type="button" data-tab="${id}" aria-selected="${tab === id}">
+          ${icon()}
+          ${esc(label)}
+        </button>`).join("")}
+      </nav>
     </main>
   `;
   document.querySelector("#sync").onclick = () => sync();
-  document.querySelector("#prev")?.addEventListener("click", () => shift(-1));
-  document.querySelector("#next")?.addEventListener("click", () => shift(1));
+  document.querySelector("#prev").onclick = () => shift(-1);
+  document.querySelector("#next").onclick = () => shift(1);
+  document.querySelectorAll("[data-tab]").forEach((button) => {
+    button.onclick = () => {
+      tab = button.dataset.tab;
+      render();
+    };
+  });
 }
 
-function bodyCard(view) {
-  const weightPct = progress(view.startWeight, view.weight, view.targetWeight);
-  const fatPct = progress(view.startFat, view.fat, view.targetFat);
-  const waistPct = progress(view.startWaist, view.waistCm, view.absWaist);
-  const fatMass = num(view.latest?.Fat_Mass_kg) ?? num(view.profile.Current_Fat_Mass_kg);
-  const leanMass = num(view.latest?.Lean_Mass_kg) ?? num(view.profile.Current_Lean_Mass_kg);
+function panels(view) {
+  if (tab === "body") return bodyPanel(view);
+  if (tab === "activity") return activityPanel(view);
+  if (tab === "log") return logPanel(view);
+  return todayPanel(view);
+}
+
+function todayPanel(view) {
+  const day = view.day;
+  const net = num(day?.Net_Active_Burn_kcal) || 0;
+  const steps = num(day?.Total_Steps) || 0;
+  const protein = num(day?.Protein_g) || 0;
   return `
-    <section class="stack">
+    <section class="hero">
+      ${ringStack([
+        { color: "#fa114f", value: net, goal: MOVE_GOAL },
+        { color: "#92e82a", value: steps, goal: STEP_GOAL },
+        { color: "#1ee4e1", value: protein, goal: view.proteinTarget },
+      ], fmt(net, 0), "kcal net")}
+      <ul class="legend">
+        ${legendItem("#fa114f", "Move", "Active burn", `${fmt(net, 0)} / ${fmt(MOVE_GOAL, 0)}`)}
+        ${legendItem("#92e82a", "Steps", "Daily steps", `${fmt(steps, 0)} / ${fmt(STEP_GOAL, 0)}`)}
+        ${legendItem("#1ee4e1", "Protein", `of ${fmt(view.proteinTarget, 0)} g`, `${fmt(protein, 0)} g`)}
+      </ul>
+    </section>
+    <section class="tiles">
+      ${tile("Eaten", fmt(day?.Food_Intake_kcal, 0), foodNote(day, view.intakeTarget), "#1ee4e1")}
+      ${tile("Deficit", fmt(day?.Net_Deficit_kcal, 0), `Maintenance ${fmt(day?.True_TDEE_kcal, 0)}`, "#fa114f")}
+      ${tile("Walk", fmt(day?.Walk_km, 2), "kilometres", "#92e82a")}
+      ${tile("Run", fmt(day?.Run_km, 2), "kilometres", "#ffd60a")}
+    </section>
+  `;
+}
+
+function bodyPanel(view) {
+  const weightPct = clampPct(progress(view.startWeight, view.weight, view.targetWeight));
+  const fatPct = clampPct(progress(view.startFat, view.fat, view.targetFat));
+  const waistPct = clampPct(progress(view.startWaist, view.waistCm, view.absWaist));
+  const fatMass = num(view.latest?.Fat_Mass_kg) ?? num(view.profile.Current_Fat_Mass_kg) ?? 0;
+  const leanMass = num(view.latest?.Lean_Mass_kg) ?? num(view.profile.Current_Lean_Mass_kg) ?? 0;
+  const totalMass = fatMass + leanMass || 1;
+  return `
+    <section class="pair">
       <article class="card">
-        <h2>Toward ${fmt(view.targetWeight, 1)} kg and ${fmt(view.targetFat, 1)}% fat</h2>
-        ${meter("Weight", `${fmt(view.weight, 1)} kg`, `${fmt(view.startWeight, 1)} → ${fmt(view.targetWeight, 1)} kg`, weightPct)}
-        ${meter("Body fat", `${fmt(view.fat, 1)}%`, `${fmt(view.startFat, 1)}% → ${fmt(view.targetFat, 1)}%`, fatPct)}
-        ${meter("Waist", `${fmt(inches(view.waistCm), 1)} in · ${fmt(view.waistCm, 2)} cm`, `Abs line ${fmt(inches(view.absWaist), 1)} in · ${fmt(view.absWaist, 1)} cm`, waistPct)}
-        <div class="ref">
-          <div><span class="label">Waist to height</span><strong>${fmt(view.whtr, 3)}</strong><span class="formula">Healthy is under 0.500 · ${fmt(inches(view.healthyWaist), 1)} in / ${fmt(view.healthyWaist, 1)} cm</span></div>
-          <div><span class="label">BMI</span><strong>${fmt(view.bmi, 2)}</strong><span class="formula">Height ${feetInches(view.heightCm)} · ${fmt(view.heightCm, 1)} cm</span></div>
-          <div><span class="label">Fat mass</span><strong>${fmt(fatMass, 2)} kg</strong></div>
-          <div><span class="label">Lean mass</span><strong>${fmt(leanMass, 2)} kg</strong></div>
-        </div>
+        ${miniRing("#fa114f", weightPct)}
+        <p class="k">Weight</p>
+        <strong class="statline">${esc(fmt(view.weight, 1))}</strong>
+        <p>${esc(fmt(view.startWeight, 1))} kg toward ${esc(fmt(view.targetWeight, 1))} kg</p>
+      </article>
+      <article class="card">
+        ${miniRing("#92e82a", fatPct)}
+        <p class="k">Body fat</p>
+        <strong class="statline">${esc(fmt(view.fat, 1))}%</strong>
+        <p>${esc(fmt(view.startFat, 1))}% toward ${esc(fmt(view.targetFat, 1))}%</p>
       </article>
     </section>
-  `;
-}
-
-function totalsCard(deficit, fatLossG, days) {
-  return `
-    <article class="card">
-      <h2>Since the log started</h2>
-      <div class="ref">
-        <div><span class="label">Days</span><strong>${esc(days)}</strong></div>
-        <div><span class="label">Logged deficit</span><strong>${fmt(deficit, 0)} kcal</strong></div>
-        <div><span class="label">Estimated fat loss</span><strong>${fmt(fatLossG, 0)} g</strong><span class="formula">${fmt((fatLossG || 0) / 1000, 2)} kg from the sheet</span></div>
+    <article class="card" style="margin-top:10px">
+      <h2>Waist</h2>
+      <strong class="statline">${esc(fmt(inches(view.waistCm), 1))} in</strong>
+      <p>${esc(fmt(view.waistCm, 2))} cm · height ${esc(feetInches(view.heightCm))} · waist/height ${esc(fmt(view.whtr, 3))}</p>
+      <p>Healthy under 0.50 is ${esc(fmt(inches(view.healthyWaist), 1))} in. Abs line is ${esc(fmt(inches(view.absWaist), 1))} in / ${esc(fmt(view.absWaist, 1))} cm. ${esc(Math.round(waistPct))}% of that distance.</p>
+      <h2 style="margin-top:16px">Composition</h2>
+      <div class="split" aria-hidden="true">
+        <span class="fat" style="width:${(fatMass / totalMass) * 100}%"></span>
+        <span class="lean" style="width:${(leanMass / totalMass) * 100}%"></span>
       </div>
+      <p>${esc(fmt(fatMass, 2))} kg fat · ${esc(fmt(leanMass, 2))} kg lean · BMI ${esc(fmt(view.bmi, 2))}</p>
     </article>
-  `;
-}
-
-function dayBlock({ day, logs, dates, intakeTarget, proteinTarget }) {
-  if (!day) return `<article class="card"><p class="formula">The sheet has no daily rows yet.</p></article>`;
-  const food = num(day.Food_Intake_kcal);
-  return `
-    <section class="stack">
-      <div class="day-switch">
-        <button class="icon-btn" id="prev" type="button" aria-label="Previous day">←</button>
-        <strong>${esc(formatDay(day.Date))}</strong>
-        <button class="icon-btn" id="next" type="button" aria-label="Next day">→</button>
-      </div>
-      <section class="grid">
-        <article class="card stat"><span class="label">Eaten</span><strong>${fmt(food, 0)}</strong><em>${food ? `of ${fmt(intakeTarget, 0)} kcal` : "No food logged"}</em></article>
-        <article class="card stat"><span class="label">Protein</span><strong>${fmt(day.Protein_g, 0)}</strong><em>of ${fmt(proteinTarget, 0)} g</em></article>
-        <article class="card stat"><span class="label">Net burn</span><strong>${fmt(day.Net_Active_Burn_kcal, 0)}</strong><em>${fmt(day.Gross_Burn_kcal, 0)} gross · watch ${fmt(day.Watch_Burn_kcal, 0)}</em></article>
-        <article class="card stat"><span class="label">Deficit</span><strong>${fmt(day.Net_Deficit_kcal, 0)}</strong><em>Maintenance ${fmt(day.True_TDEE_kcal, 0)}</em></article>
-        <article class="card stat"><span class="label">Walk</span><strong>${fmt(day.Walk_km, 2)}</strong><em>km</em></article>
-        <article class="card stat"><span class="label">Run</span><strong>${fmt(day.Run_km, 2)}</strong><em>km · ${fmt(day.Total_Steps, 0)} steps</em></article>
-      </section>
-      ${logs.map(logCard).join("") || `<article class="card"><p class="formula">No raw rows for this day.</p></article>`}
+    <section class="tiles">
+      ${tile("Logged deficit", fmt(view.deficit, 0), "kcal across saved days", "#fa114f")}
+      ${tile("Est. fat loss", fmt(view.fatLossG, 0), "grams from the sheet", "#ffd60a")}
     </section>
   `;
 }
 
-function logCard(row) {
-  const type = String(row.Type || "").toUpperCase();
-  const title = row.Activity_or_Meal || type || "Entry";
+function activityPanel(view) {
+  const workouts = view.logs.filter((row) => String(row.Type || "").toUpperCase() === "WORKOUT");
+  return `
+    <section class="tiles">
+      ${tile("Net burn", fmt(view.day?.Net_Active_Burn_kcal, 0), `${fmt(view.day?.Gross_Burn_kcal, 0)} gross`, "#fa114f")}
+      ${tile("Watch", fmt(view.day?.Watch_Burn_kcal, 0), "workout calories", "#ffd60a")}
+      ${tile("Steps", fmt(view.day?.Total_Steps, 0), "on this day", "#92e82a")}
+      ${tile("Distance", fmt((num(view.day?.Walk_km) || 0) + (num(view.day?.Run_km) || 0), 2), "walk + run km", "#1ee4e1")}
+    </section>
+    <h2 class="section-title">Sessions</h2>
+    ${workouts.map(sessionCard).join("") || `<p class="empty">No workouts on this day.</p>`}
+  `;
+}
+
+function logPanel(view) {
+  if (!view.logs.length) return `<p class="empty">No rows for this day. Log in Gemini, then tap Sync.</p>`;
+  return view.logs.map((row) => `
+    <article class="log">
+      <div class="rail"><span style="background:${rowColor(row)}"></span></div>
+      <div>
+        <header>
+          <h3>${esc(row.Activity_or_Meal || row.Type || "Entry")}</h3>
+          <span class="kcal ${isFood(row) ? "food" : ""}">${esc(rowValue(row))}</span>
+        </header>
+        <p class="meta">${esc([row.Time, row.Type].filter(Boolean).join(" · "))}</p>
+        <p>${esc(detailLine(row))}</p>
+        ${row.Notes ? `<p>${esc(row.Notes)}</p>` : ""}
+      </div>
+    </article>
+  `).join("");
+}
+
+function sessionCard(row) {
   const bits = [];
   if (num(row.Distance_km) != null) bits.push(`${fmt(row.Distance_km, 2)} km`);
-  if (num(row.Duration_min) != null) bits.push(`${fmt(row.Duration_min, 1)} min`);
+  if (num(row.Duration_min) != null) bits.push(`${fmt(row.Duration_min, 0)} min`);
   if (num(row.Avg_Speed_kmh) != null) bits.push(`${fmt(row.Avg_Speed_kmh, 1)} km/h`);
   if (num(row.Avg_HR_bpm) != null) bits.push(`${fmt(row.Avg_HR_bpm, 0)} bpm`);
-  if (num(row.Steps) != null) bits.push(`${fmt(row.Steps, 0)} steps`);
-  const food = num(row.Food_Calories_kcal);
-  const right = type === "MEAL" || (food != null && food > 0)
-    ? `${fmt(food, 0)} kcal`
-    : `${fmt(row.Calc_Net_Burn_kcal, 0)} net`;
   return `
-    <article class="card entry">
+    <article class="session">
       <header>
-        <strong>${esc(title)}${row.Time ? ` · ${esc(row.Time)}` : ""}</strong>
-        <span class="kcal">${esc(right)}</span>
+        <h3>${esc(row.Activity_or_Meal || "Workout")}</h3>
+        <span class="kcal">${esc(fmt(row.Calc_Net_Burn_kcal, 0))} net</span>
       </header>
-      ${bits.length ? `<p class="formula">${esc(bits.join(" · "))}</p>` : ""}
-      ${num(row.Calc_Gross_Burn_kcal) != null && type !== "MEAL" ? `<p class="formula">Gross ${esc(fmt(row.Calc_Gross_Burn_kcal, 0))} · watch ${esc(fmt(row.Watch_Calories_kcal, 0))}${num(row.Protein_g) ? ` · ${esc(fmt(row.Protein_g, 0))} g protein` : ""}</p>` : ""}
-      ${row.Details ? `<p class="formula">${esc(row.Details)}</p>` : ""}
-      ${row.Notes ? `<p class="formula">${esc(row.Notes)}</p>` : ""}
+      <p class="meta">${esc(row.Time || "")}</p>
+      <p>${esc(bits.join(" · "))}</p>
+      <p>Gross ${esc(fmt(row.Calc_Gross_Burn_kcal, 0))} · watch ${esc(fmt(row.Watch_Calories_kcal, 0))}</p>
+      ${row.Details ? `<p>${esc(row.Details)}</p>` : ""}
     </article>
   `;
 }
 
-function meter(label, value, caption, pct) {
-  const width = Math.max(0, Math.min(100, pct || 0));
+function ringStack(items, center, caption) {
+  const rings = items.map((item, index) => {
+    const radius = 98 - index * 24;
+    const circ = 2 * Math.PI * radius;
+    const pct = item.goal ? Math.max(0, Math.min(1, item.value / item.goal)) : 0;
+    return { ...item, radius, circ, dash: circ * pct };
+  });
   return `
-    <div class="meter">
-      <div class="meter-top"><span>${esc(label)}</span><strong>${esc(value)}</strong></div>
-      <div class="bar" aria-hidden="true"><span style="width:${width}%"></span></div>
-      <p class="formula">${esc(caption)} · ${esc(Math.round(width))}% of the way</p>
+    <div class="ring-wrap">
+      <svg class="rings" viewBox="0 0 240 240" role="img" aria-label="Daily rings">
+        ${rings.map((ring) => `
+          <circle class="ring-track" cx="120" cy="120" r="${ring.radius}" stroke="${ring.color}"></circle>
+          <circle class="ring-val" cx="120" cy="120" r="${ring.radius}" stroke="${ring.color}"
+            stroke-dasharray="${ring.circ}" style="--circ:${ring.circ};--target:${ring.circ - ring.dash}"></circle>
+        `).join("")}
+      </svg>
+      <div class="ring-center"><strong>${esc(center)}</strong><span>${esc(caption)}</span></div>
     </div>
   `;
+}
+
+function miniRing(color, pct) {
+  const radius = 42;
+  const circ = 2 * Math.PI * radius;
+  const shown = Math.max(0, Math.min(100, pct));
+  const dash = circ * (shown / 100);
+  return `
+    <div class="mini-wrap">
+      <svg class="mini-ring" viewBox="0 0 120 120" aria-hidden="true">
+        <circle class="ring-track" cx="60" cy="60" r="${radius}" stroke="${color}" stroke-width="10"></circle>
+        <circle class="ring-val" cx="60" cy="60" r="${radius}" stroke="${color}" stroke-width="10"
+          stroke-dasharray="${circ}" style="--circ:${circ};--target:${circ - dash}"></circle>
+      </svg>
+      <strong>${Math.round(shown)}%</strong>
+    </div>
+  `;
+}
+
+function legendItem(color, name, note, value) {
+  return `<li><i class="dot" style="background:${color}"></i><div><span class="name" style="color:${color}">${esc(name)}</span><small>${esc(note)}</small></div><b>${esc(value)}</b></li>`;
+}
+
+function tile(label, value, note, color) {
+  return `<article class="tile"><p class="k" style="color:${color}">${esc(label)}</p><strong>${esc(value)}</strong><em>${esc(note)}</em></article>`;
+}
+
+function model() {
+  const profile = book?.profile || {};
+  const latest = latestRow(book?.summary || []);
+  const day = (book?.summary || []).find((row) => row.Date === selectedDate) || latest;
+  const logs = (book?.logs || []).filter((row) => row.Date === day?.Date);
+  const heightCm = num(profile.Height_cm) ?? 177.8;
+  const waistCm = num(day?.Effective_Waist_cm) ?? num(profile.Latest_Waist_cm);
+  return {
+    profile,
+    latest,
+    day,
+    logs,
+    weight: num(day?.Effective_Weight_kg) ?? num(profile.Latest_Weight_kg) ?? num(profile.Starting_Weight_kg),
+    fat: num(day?.Effective_BodyFat_Pct) ?? num(profile.Latest_BodyFat_Pct),
+    waistCm,
+    startWeight: num(profile.Starting_Weight_kg) ?? 85.5,
+    targetWeight: num(profile.Target_Weight_kg) ?? 71,
+    startFat: num(profile.Starting_BodyFat_Pct) ?? 27.8,
+    targetFat: num(profile.Target_BodyFat_Pct) ?? 13,
+    startWaist: num(profile.Starting_Waist_cm) ?? 104.14,
+    healthyWaist: num(profile.Target_Waist_Healthy_cm) ?? 88.9,
+    absWaist: num(profile.Target_Waist_Abs_cm) ?? 81.3,
+    intakeTarget: num(profile.Target_Intake_kcal) ?? 2000,
+    proteinTarget: num(profile.Target_Protein_g) ?? 135,
+    heightCm,
+    whtr: num(day?.Waist_to_Height_Ratio) ?? (waistCm != null ? waistCm / heightCm : null),
+    bmi: num(day?.BMI) ?? num(profile.Current_BMI),
+    deficit: sum(book?.summary, "Net_Deficit_kcal"),
+    fatLossG: sum(book?.summary, "Est_Fat_Loss_g"),
+  };
 }
 
 async function sync() {
   if (syncing) return;
   syncing = true;
-  banner = book ? "Syncing the sheet…" : "Loading the sheet…";
+  banner = book ? "Syncing…" : "Loading the sheet…";
   warn = false;
   render();
   try {
@@ -172,10 +274,10 @@ async function sync() {
     if (!datesIn(book.summary).includes(selectedDate)) selectedDate = latestDate(book);
     const when = new Date(book.fetchedAt).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" });
     const dayWord = book.summary.length === 1 ? "day" : "days";
-    banner = `Synced at ${when}. ${book.summary.length} ${dayWord}, ${book.logs.length} rows.`;
+    banner = `Synced ${when} · ${book.summary.length} ${dayWord} · ${book.logs.length} rows`;
     warn = false;
   } catch (error) {
-    banner = error?.message || "The sheet did not load. Share Gagan_Fitness_DB as anyone with the link can view, then tap Sync.";
+    banner = error?.message || "The sheet did not load. Share it as anyone with the link can view, then sync again.";
     warn = true;
   } finally {
     syncing = false;
@@ -185,30 +287,66 @@ async function sync() {
 
 function shift(delta) {
   const dates = datesIn(book?.summary || []);
-  const index = dates.indexOf(selectedDate);
-  const next = dates[index + delta];
+  const next = dates[dates.indexOf(selectedDate) + delta];
   if (!next) return;
   selectedDate = next;
   banner = "";
   render();
 }
 
+function foodNote(day, target) {
+  const food = num(day?.Food_Intake_kcal);
+  if (!food) return "No food logged";
+  return `of ${fmt(target, 0)} kcal`;
+}
+
+function isFood(row) {
+  const type = String(row.Type || "").toUpperCase();
+  return type === "MEAL" || type === "FOOD" || (num(row.Food_Calories_kcal) || 0) > 0;
+}
+
+function rowColor(row) {
+  const name = String(row.Activity_or_Meal || "").toLowerCase();
+  if (isFood(row)) return "#1ee4e1";
+  if (name.includes("run")) return "#fa114f";
+  return "#92e82a";
+}
+
+function rowValue(row) {
+  if (isFood(row)) return `${fmt(row.Food_Calories_kcal, 0)} kcal`;
+  if (num(row.Calc_Net_Burn_kcal) != null) return `${fmt(row.Calc_Net_Burn_kcal, 0)} net`;
+  if (num(row.Weight_kg) != null) return `${fmt(row.Weight_kg, 1)} kg`;
+  return row.Type || "";
+}
+
+function detailLine(row) {
+  const bits = [];
+  if (num(row.Distance_km) != null) bits.push(`${fmt(row.Distance_km, 2)} km`);
+  if (num(row.Duration_min) != null) bits.push(`${fmt(row.Duration_min, 0)} min`);
+  if (num(row.Avg_HR_bpm) != null) bits.push(`${fmt(row.Avg_HR_bpm, 0)} bpm`);
+  if (num(row.Protein_g) && isFood(row)) bits.push(`${fmt(row.Protein_g, 0)} g protein`);
+  if (row.Details) bits.push(row.Details);
+  return bits.join(" · ");
+}
+
+function tabLabel(id) {
+  return TABS.find(([key]) => key === id)?.[1] || "Today";
+}
+
 function readCache() {
   try {
-    const raw = sessionStorage.getItem(CACHE_KEY);
-    return raw ? JSON.parse(raw) : null;
+    return JSON.parse(sessionStorage.getItem(CACHE_KEY) || "null");
   } catch {
     return null;
   }
 }
 
 function datesIn(rows) {
-  return [...new Set(rows.map((row) => row.Date).filter(Boolean))].sort();
+  return [...new Set((rows || []).map((row) => row.Date).filter(Boolean))].sort();
 }
 
 function latestDate(data) {
-  const dates = datesIn(data?.summary || []);
-  return dates[dates.length - 1] || "";
+  return datesIn(data?.summary || []).at(-1) || "";
 }
 
 function latestRow(rows) {
@@ -225,17 +363,17 @@ function progress(start, current, target) {
   return ((start - current) / (start - target)) * 100;
 }
 
+function clampPct(value) {
+  return Math.max(0, Math.min(100, value || 0));
+}
+
 function inches(cm) {
   return cm == null ? null : cm / 2.54;
 }
 
 function feetInches(cm) {
-  const total = Math.round(cm / 2.54);
+  const total = Math.round((cm || 0) / 2.54);
   return `${Math.floor(total / 12)} ft ${total % 12} in`;
-}
-
-function line(parts) {
-  return parts.filter(Boolean).join(" · ");
 }
 
 function fmt(value, digits) {
@@ -246,16 +384,28 @@ function fmt(value, digits) {
 
 function formatDay(iso) {
   const date = new Date(`${iso}T12:00:00`);
-  if (Number.isNaN(date.getTime())) return iso || "—";
+  if (Number.isNaN(date.getTime())) return iso || "Fit-Track";
   return date.toLocaleDateString("en-IN", { day: "numeric", month: "short" });
 }
 
 function esc(value) {
   return String(value ?? "").replace(/[&<>"']/g, (char) => ({
-    "&": "&amp;",
-    "<": "&lt;",
-    ">": "&gt;",
-    '"': "&quot;",
-    "'": "&#39;",
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
   })[char]);
+}
+
+function iconSync() {
+  return `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 12a8 8 0 0 1-14.5 4.5M4 12a8 8 0 0 1 14.5-4.5"/><path d="M16 4h4v4M8 20H4v-4"/></svg>`;
+}
+function iconRings() {
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="4"/></svg>`;
+}
+function iconBody() {
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="7" r="3"/><path d="M6 21v-2a6 6 0 0 1 12 0v2"/></svg>`;
+}
+function iconRun() {
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="14" cy="5" r="2"/><path d="M6 21l4-6 3 2 4-6M8 10l3 1 4-2 3 1"/></svg>`;
+}
+function iconList() {
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 6h12M8 12h12M8 18h12"/><circle cx="4" cy="6" r="1" fill="currentColor"/><circle cx="4" cy="12" r="1" fill="currentColor"/><circle cx="4" cy="18" r="1" fill="currentColor"/></svg>`;
 }

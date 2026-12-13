@@ -1,5 +1,5 @@
 const SHEET_ID = "1uB6GLHxdr9UquhKPKeXzXHBTIwaDJJQoIkosuKP4feo";
-const TABS = ["Daily_Summary", "Raw_Logs", "Profile_Config", "Food_Logs", "Weekly_Reports"];
+const TABS = ["Daily_Summary", "Raw_Logs", "Profile_Config", "Food_Logs", "Weekly_Reports", "Monthly_Reports"];
 
 let loadQueue = Promise.resolve();
 
@@ -44,6 +44,7 @@ export function loadWorkbook() {
     const logs = [];
     const food = [];
     const reports = [];
+    const months = [];
     const profileRows = [];
     for (const name of TABS) {
       const rows = await loadSheet(name);
@@ -51,6 +52,7 @@ export function loadWorkbook() {
       if (name === "Raw_Logs") logs.push(...rows);
       if (name === "Food_Logs") food.push(...rows);
       if (name === "Weekly_Reports") reports.push(...rows);
+      if (name === "Monthly_Reports") months.push(...rows);
       if (name === "Profile_Config") profileRows.push(...rows);
     }
     return {
@@ -58,6 +60,7 @@ export function loadWorkbook() {
       logs,
       food,
       reports,
+      months,
       profile: profileFromRows(profileRows),
       fetchedAt: new Date().toISOString(),
     };

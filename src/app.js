@@ -1,7 +1,9 @@
 import { loadWorkbook, num } from "./sheet.js";
 
 const app = document.querySelector("#app");
-const CACHE_KEY = "fit-track-sheet-v4";
+const CACHE_KEY = "fit-track-sheet-v5";
+const DEFICIT_COLOR = "#92e82a";
+const SURPLUS_COLOR = "#ffd60a";
 const MOVE_GOAL = 500;
 const STEP_GOAL = 10000;
 const TABS = [
@@ -16,6 +18,7 @@ const TABS = [
 let book = readCache();
 let selectedDate = latestDate(book);
 let tab = "today";
+let reportSpan = "week";
 let reportCursor = 0;
 let banner = book ? "" : "Loading the sheet…";
 let warn = false;
@@ -31,12 +34,12 @@ function render() {
       <header class="top">
         <div>
           <p class="eyebrow">${esc(tabLabel(tab))}</p>
-          <h1>${esc(tab === "reports" && view.report ? weekTitle(view.report) : (view.date ? formatDay(view.date) : "Fit-Track"))}</h1>
+          <h1>${esc(tab === "reports" && view.report ? periodTitle(view.report) : (view.date ? formatDay(view.date) : "Fit-Track"))}</h1>
         </div>
         <div class="daybar">
-          <button id="prev" type="button" aria-label="${tab === "reports" ? "Previous week" : "Previous day"}">‹</button>
+          <button id="prev" type="button" aria-label="${tab === "reports" ? `Previous ${reportSpan}` : "Previous day"}">‹</button>
           <button class="sync${syncing ? " spin" : ""}" id="sync" type="button" aria-label="Sync" ${syncing ? "disabled" : ""}>${iconSync()}</button>
-          <button id="next" type="button" aria-label="${tab === "reports" ? "Next week" : "Next day"}">›</button>
+          <button id="next" type="button" aria-label="${tab === "reports" ? `Next ${reportSpan}` : "Next day"}">›</button>
         </div>
       </header>
       ${banner ? `<p class="banner${warn ? " warn" : ""}">${esc(banner)}</p>` : ""}
@@ -56,6 +59,20 @@ function render() {
     button.onclick = () => {
       tab = button.dataset.tab;
       if (tab === "reports") reportCursor = reportIndexFor(selectedDate);
+      render();
+    };
+  });
+  document.querySelectorAll("[data-span]").forEach((button) => {
+    button.onclick = () => {
+      reportSpan = button.dataset.span;
+      reportCursor = reportIndexFor(selectedDate);
+      render();
+    };
+  });
+  document.querySelectorAll("[data-date]").forEach((button) => {
+    button.onclick = () => {
+      selectedDate = button.dataset.date;
+      banner = "";
       render();
     };
   });
@@ -90,10 +107,11 @@ function todayPanel(view) {
     </section>
     <section class="tiles">
       ${tile("Eaten", fmt(day?.Food_Intake_kcal, 0), foodNote(day, view.intakeTarget), "#1ee4e1")}
-      ${tile("Deficit", fmt(day?.Net_Deficit_kcal, 0), `Maintenance ${fmt(day?.True_TDEE_kcal, 0)}`, "#fa114f")}
+      ${balanceTile(day?.Net_Deficit_kcal, `Maintenance ${fmt(day?.True_TDEE_kcal, 0)}`)}
       ${tile("Walk", fmt(day?.Walk_km, 2), "kilometres", "#92e82a")}
       ${tile("Run", fmt(day?.Run_km, 2), "kilometres", "#ffd60a")}
     </section>
+    ${recentDays()}
   `;
 }
 
@@ -132,8 +150,8 @@ function bodyPanel(view) {
       <p>${esc(fmt(fatMass, 2))} kg fat · ${esc(fmt(leanMass, 2))} kg lean · BMI ${esc(fmt(view.bmi, 2))}</p>
     </article>
     <section class="tiles">
-      ${tile("Logged deficit", fmt(view.deficit, 0), "kcal across saved days", "#fa114f")}
-      ${tile("Est. fat loss", fmt(view.fatLossG, 0), "grams from the sheet", "#ffd60a")}
+      ${balanceTile(view.deficit, "across saved days")}
+      ${fatChangeTile(view.fatLossG)}
     </section>
   `;
 }
@@ -209,24 +227,32 @@ function mealCard(row) {
 
 function reportsPanel(view) {
   const report = view.report;
-  if (!report) return `<p class="empty">No weekly report in the sheet yet.</p>`;
+  const spanName = reportSpan === "month" ? "month" : "week";
+  const pills = `
+    <div class="pills" role="tablist" aria-label="Report period">
+      <button type="button" data-span="week" aria-selected="${reportSpan === "week"}">Weekly</button>
+      <button type="button" data-span="month" aria-selected="${reportSpan === "month"}">Monthly</button>
+    </div>
+  `;
+  if (!report) return `${pills}<p class="empty">No ${spanName}ly report in the sheet yet.</p>`;
   const suggestions = suggestionItems(report.Key_Suggestions);
   const variance = num(report.Weight_Variance_kg);
   return `
+    ${pills}
     <article class="card status">
-      <h2>${esc(report.Report_ID || "Week")}</h2>
+      <h2>${esc(report.Report_ID || spanName)}</h2>
       <p>${esc(report.Status_Summary || "")}</p>
     </article>
     <h2 class="section-title">Scorecard</h2>
     <section class="tiles">
       ${tile("Days", fmt(report.Days_Logged, 0), "logged", "#1ee4e1")}
       ${tile("Steps", fmt(report.Avg_Daily_Steps, 0), "average / day", "#92e82a")}
-      ${tile("Walk", fmt(report.Walk_km, 2), "km this week", "#92e82a")}
-      ${tile("Run", fmt(report.Run_km, 2), "km this week", "#ffd60a")}
+      ${tile("Walk", fmt(report.Walk_km, 2), `km this ${spanName}`, "#92e82a")}
+      ${tile("Run", fmt(report.Run_km, 2), `km this ${spanName}`, "#ffd60a")}
       ${tile("Net burn", fmt(report.Avg_Net_Burn_kcal, 0), "kcal / day", "#fa114f")}
       ${tile("Food", fmt(report.Avg_Food_Intake_kcal, 0), `of ${fmt(view.intakeTarget, 0)} kcal`, "#1ee4e1")}
       ${tile("Protein", fmt(report.Avg_Protein_g, 0), `of ${fmt(view.proteinTarget, 0)} g`, "#92e82a")}
-      ${tile("Deficit", fmt(report.Total_Net_Deficit_kcal, 0), "kcal this week", "#fa114f")}
+      ${balanceTile(report.Total_Net_Deficit_kcal, `this ${spanName}`)}
     </section>
     <article class="card" style="margin-top:14px">
       <h2>Expected vs scale</h2>
@@ -237,13 +263,58 @@ function reportsPanel(view) {
       </div>
     </article>
     <section class="tiles">
-      ${tile("Expected", `${fmt(report.Expected_Fat_Loss_kg, 2)} kg`, "fat loss from deficit", "#1ee4e1")}
+      ${expectedTile(report)}
       ${tile("Actual", signedKg(report.Actual_Weight_Change_kg), "scale change", "#fa114f")}
-      ${tile("Variance", signedKg(variance), varianceNote(variance), variance != null && variance < 0 ? "#fa114f" : "#92e82a")}
+      ${tile("Variance", signedKg(variance), varianceNote(variance), variance != null && variance < 0 ? "#fa114f" : DEFICIT_COLOR)}
       ${tile("Waist", `${fmt(report.End_Waist_cm, 2)} cm`, `${fmt(report.End_BodyFat_Pct, 1)}% body fat`, "#ffd60a")}
     </section>
     <h2 class="section-title">Suggestions</h2>
     ${suggestions.length ? `<ol class="suggest">${suggestions.map((item, index) => `<li><b>${index + 1}</b><span>${esc(item)}</span></li>`).join("")}</ol>` : `<p class="empty">No suggestions on this report.</p>`}
+  `;
+}
+
+function balanceTile(kcal, scope) {
+  const n = num(kcal);
+  if (n == null) return tile("Deficit", "—", scope, DEFICIT_COLOR);
+  if (n < 0) return tile("Surplus", `${fmt(Math.abs(n), 0)} kcal`, scope, SURPLUS_COLOR);
+  return tile("Deficit", `${n > 0 ? "+" : ""}${fmt(n, 0)} kcal`, scope, DEFICIT_COLOR);
+}
+
+function fatChangeTile(grams) {
+  const n = num(grams);
+  if (n == null) return tile("Est. fat loss", "—", "from the sheet", "#ffd60a");
+  if (n < 0) return tile("Est. fat gain", `${fmt(Math.abs(n), 0)} g`, "from the surplus", SURPLUS_COLOR);
+  return tile("Est. fat loss", `${fmt(n, 0)} g`, "from the sheet", "#ffd60a");
+}
+
+function expectedTile(report) {
+  const n = num(report.Expected_Fat_Loss_kg);
+  if (n == null) return tile("Expected", "—", "", "#1ee4e1");
+  if (n < 0) return tile("Expected", `${fmt(Math.abs(n), 2)} kg`, "fat gain from surplus", SURPLUS_COLOR);
+  return tile("Expected", `${fmt(n, 2)} kg`, "fat loss from deficit", "#1ee4e1");
+}
+
+function recentDays() {
+  const rows = [...(book?.summary || [])]
+    .filter((row) => row.Date)
+    .sort((a, b) => String(b.Date).localeCompare(String(a.Date)))
+    .slice(0, 14);
+  if (!rows.length) return "";
+  return `
+    <h2 class="section-title">Recent days</h2>
+    <div class="daylist">
+      ${rows.map((row) => {
+        const km = (num(row.Walk_km) || 0) + (num(row.Run_km) || 0);
+        const rest = km === 0 && !(num(row.Total_Steps) > 0);
+        const balance = num(row.Net_Deficit_kcal);
+        const surplus = balance != null && balance < 0;
+        const badge = balance == null ? "" : `<span class="badge ${surplus ? "surplus" : "deficit"}">${surplus ? `${fmt(Math.abs(balance), 0)} surplus` : `${balance > 0 ? "+" : ""}${fmt(balance, 0)} deficit`}</span>`;
+        return `<button type="button" class="dayrow${row.Date === selectedDate ? " on" : ""}" data-date="${esc(row.Date)}">
+          <span><strong>${esc(formatDay(row.Date))}</strong><small>${rest ? "Rest" : `${fmt(km, 2)} km`}</small></span>
+          ${badge}
+        </button>`;
+      }).join("")}
+    </div>
   `;
 }
 
@@ -282,8 +353,8 @@ function weightChart(report) {
       <circle cx="${x1}" cy="${yOf(actual)}" r="5" fill="#fa114f"></circle>
       <text x="248" y="${yExp + 4}" fill="#1ee4e1" font-size="12">${esc(fmt(expected, 2))}</text>
       <text x="248" y="${yAct + 4}" fill="#fa114f" font-size="12">${esc(fmt(actual, 2))}</text>
-      <text x="${x0}" y="160" fill="rgba(255,255,255,0.45)" font-size="11">${esc(formatDay(report.Week_Start))}</text>
-      <text x="${x1}" y="160" fill="rgba(255,255,255,0.45)" font-size="11" text-anchor="end">${esc(formatDay(report.Week_End))}</text>
+      <text x="${x0}" y="160" fill="rgba(255,255,255,0.45)" font-size="11">${esc(formatDay(periodStart(report)))}</text>
+      <text x="${x1}" y="160" fill="rgba(255,255,255,0.45)" font-size="11" text-anchor="end">${esc(formatDay(periodEnd(report)))}</text>
     </svg>
   `;
 }
@@ -296,8 +367,8 @@ function suggestionItems(text) {
 }
 
 function varianceNote(variance) {
-  if (variance == null || variance === 0) return "matches the deficit";
-  return variance < 0 ? "behind the deficit" : "ahead of the deficit";
+  if (variance == null || variance === 0) return "matches expected";
+  return variance < 0 ? "heavier than expected" : "lighter than expected";
 }
 
 function signedKg(value) {
@@ -407,7 +478,6 @@ function model() {
     logs,
     meals: (book?.food || []).filter((row) => row.Date === (day?.Date || selectedDate)),
     date: day?.Date || selectedDate,
-    reports: sortedReports(),
     report: activeReport(),
     weight: num(day?.Effective_Weight_kg) ?? num(profile.Latest_Weight_kg) ?? num(profile.Starting_Weight_kg),
     fat: num(day?.Effective_BodyFat_Pct) ?? num(profile.Latest_BodyFat_Pct),
@@ -442,8 +512,9 @@ async function sync() {
     const when = new Date(book.fetchedAt).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" });
     const dayWord = book.summary.length === 1 ? "day" : "days";
     const meals = book.food?.length || 0;
-    const reports = book.reports?.length || 0;
-    banner = `Synced ${when} · ${book.summary.length} ${dayWord} · ${meals} meal${meals === 1 ? "" : "s"} · ${reports} report${reports === 1 ? "" : "s"}`;
+    const weeks = book.reports?.length || 0;
+    const months = book.months?.length || 0;
+    banner = `Synced ${when} · ${book.summary.length} ${dayWord} · ${meals} meal${meals === 1 ? "" : "s"} · ${weeks} week${weeks === 1 ? "" : "s"} · ${months} month${months === 1 ? "" : "s"}`;
     warn = false;
   } catch (error) {
     banner = error?.message || "The sheet did not load. Share it as anyone with the link can view, then sync again.";
@@ -457,7 +528,7 @@ async function sync() {
 function shift(delta) {
   if (tab === "reports") {
     const next = reportCursor + delta;
-    if (next < 0 || next >= sortedReports().length) return;
+    if (next < 0 || next >= periodRows().length) return;
     reportCursor = next;
     banner = "";
     render();
@@ -530,32 +601,45 @@ function latestDate(data) {
   return bookDates(data).at(-1) || "";
 }
 
-function sortedReports(data = book) {
-  return [...(data?.reports || [])].sort((a, b) => String(a.Week_Start).localeCompare(String(b.Week_Start)));
+function periodRows(data = book) {
+  const rows = reportSpan === "month" ? data?.months : data?.reports;
+  return [...(rows || [])].sort((a, b) => String(periodStart(a)).localeCompare(String(periodStart(b))));
+}
+
+function periodStart(row) {
+  return row?.[reportSpan === "month" ? "Month_Start" : "Week_Start"] || "";
+}
+
+function periodEnd(row) {
+  return row?.[reportSpan === "month" ? "Month_End" : "Week_End"] || "";
 }
 
 function reportIndexFor(date, data = book) {
-  const rows = sortedReports(data);
-  const index = rows.findIndex((row) => date >= row.Week_Start && date <= row.Week_End);
+  const rows = periodRows(data);
+  const index = rows.findIndex((row) => date >= periodStart(row) && date <= periodEnd(row));
   return index >= 0 ? index : Math.max(0, rows.length - 1);
 }
 
 function activeReport() {
-  const rows = sortedReports();
+  const rows = periodRows();
   if (!rows.length) return null;
   const index = tab === "reports" ? reportCursor : reportIndexFor(selectedDate);
   return rows[Math.min(Math.max(index, 0), rows.length - 1)];
 }
 
-function weekTitle(report) {
-  const start = new Date(`${report.Week_Start}T12:00:00`);
-  const end = new Date(`${report.Week_End}T12:00:00`);
+function periodTitle(report) {
+  const start = new Date(`${periodStart(report)}T12:00:00`);
+  const end = new Date(`${periodEnd(report)}T12:00:00`);
   if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return report.Report_ID || "Report";
+  if (periodStart(report) === periodEnd(report)) return formatDay(periodStart(report));
+  if (reportSpan === "month" && start.getMonth() === end.getMonth() && start.getFullYear() === end.getFullYear()) {
+    return start.toLocaleDateString("en-IN", { month: "long", year: "numeric" });
+  }
   if (start.getMonth() === end.getMonth() && start.getFullYear() === end.getFullYear()) {
     const month = end.toLocaleDateString("en-IN", { month: "short" });
     return `${start.getDate()}–${end.getDate()} ${month}`;
   }
-  return `${formatDay(report.Week_Start)} – ${formatDay(report.Week_End)}`;
+  return `${formatDay(periodStart(report))} – ${formatDay(periodEnd(report))}`;
 }
 
 function total(rows, key) {

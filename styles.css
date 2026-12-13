@@ -267,6 +267,49 @@ h1 {
   box-shadow: 0 14px 0 -6px rgba(255, 255, 255, 0.16);
 }
 
+.pills {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 4px;
+  margin-bottom: 14px;
+  background: var(--card);
+  border-radius: 14px;
+}
+.pills button {
+  border-radius: 10px;
+  padding: 10px 8px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 700;
+}
+.pills button[aria-selected="true"] { background: var(--card-2); color: #fff; }
+
+.daylist { display: grid; gap: 8px; }
+.dayrow {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  text-align: left;
+  background: var(--card);
+  border-radius: 16px;
+  padding: 12px 14px;
+}
+.dayrow.on { outline: 1px solid rgba(255, 255, 255, 0.28); }
+.dayrow strong { display: block; font-size: 15px; }
+.dayrow small { color: var(--muted); font-size: 12px; }
+.badge {
+  border-radius: 99px;
+  padding: 5px 9px;
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.badge.deficit { color: #0b0b0b; background: #92e82a; }
+.badge.surplus { color: #0b0b0b; background: #ffd60a; }
+
 .chart-key { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 4px; color: var(--muted); font-size: 13px; font-weight: 650; }
 .chart-key i { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 6px; }
 .weight-chart { width: 100%; height: auto; display: block; margin-top: 6px; }
